@@ -8,10 +8,13 @@
 
 import { spawn, execFileSync } from 'child_process';
 import { createInterface } from 'readline';
-import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync, renameSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync, renameSync, appendFileSync } from 'fs';
+import { homedir } from 'os';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { addAccount, removeAccount, getAccounts, ensureDefaultAccount, validateAccountName, setAccountPriority, clearAccountPriority, CONFIG_DIR, DEFAULT_CLAUDE_DIR } from '../lib/config.js';
+import { consolidateAccounts, COMPONENTS } from '../lib/consolidate.js';
+import { makeTable } from '../lib/table.js';
 import { readCredentials, isTokenExpired, deleteKeychainEntry } from '../lib/keychain.js';
 import { checkAllUsage, checkUsage, fetchProfile } from '../lib/usage.js';
 import { pickBestAccount, pickByPriority } from '../lib/scorer.js';
@@ -33,6 +36,10 @@ ensureDefaultAccount();
 switch (command) {
   case 'add':
     await cmdAdd(args.slice(1));
+    break;
+
+  case 'onboard':
+    await cmdOnboard();
     break;
 
   case 'remove':
@@ -83,6 +90,10 @@ switch (command) {
     await cmdSetPriority(args.slice(1));
     break;
 
+  case 'consolidate':
+    await cmdConsolidate(args.slice(1));
+    break;
+
   case 'init':
     cmdInit(args[1]);
     break;
@@ -106,6 +117,86 @@ switch (command) {
 
 // ─── Commands ──────────────────────────────────────────────────────────────────
 
+/**
+ * Register a new account profile and run browser OAuth for it, then check it
+ * isn't a duplicate organization of an existing account.
+ *
+ * Shared by `cmdAdd` and the guided `cmdOnboard` wizard. Returns a result
+ * object instead of calling process.exit, so callers decide how to handle
+ * partial failures (the wizard retries; `add` exits).
+ *
+ * @param {string} name - Profile name (already validated by addAccount).
+ * @param {object} [opts]
+ * @param {string} [opts.email] - Pre-populate the login email page.
+ * @returns {Promise<{ok: boolean, reason?: string, configDir: string,
+ *   profile?: object, duplicateName?: string}>}
+ */
+async function registerAndAuth(name, { email } = {}) {
+  const configDir = addAccount(name);
+  console.log(`Account "${name}" registered.`);
+  console.log(`Config directory: ${configDir}`);
+  console.log('');
+  console.log('Opening browser for login...');
+  console.log('');
+
+  // Use `claude auth login` for browser-based OAuth.
+  // Strip CLAUDECODE env var so this works when called from inside a Claude Code session.
+  const authEnv = { ...process.env, CLAUDE_CONFIG_DIR: configDir };
+  delete authEnv.CLAUDECODE;
+
+  const authArgs = ['auth', 'login'];
+  if (email) authArgs.push('--email', email);
+
+  await new Promise((resolve) => {
+    const child = spawn('claude', authArgs, {
+      env: authEnv,
+      stdio: 'inherit',
+    });
+
+    child.on('close', () => resolve());
+    child.on('error', (err) => {
+      console.error(`Failed to launch Claude Code: ${err.message}`);
+      console.error('Make sure "claude" is installed and in your PATH.');
+      resolve();
+    });
+  });
+
+  // Verify credentials were saved
+  const creds = readCredentials(configDir);
+  if (!creds.token) {
+    return { ok: false, reason: 'no-credentials', configDir };
+  }
+
+  console.log('');
+  console.log(`Account "${name}" authenticated. Checking for duplicates...`);
+
+  // Duplicate detection: identity is the ORGANIZATION, not the email.
+  // One email can own multiple orgs — e.g. an enterprise email that, per
+  // company policy, has both an enterprise org and a personal Max plan org —
+  // each a distinct subscription with its own quota. We key on
+  // organization.uuid; only when org info is unavailable do we fall back to
+  // email so older/edge tokens still get some duplicate protection.
+  const newProfile = await fetchProfile(creds.token);
+  const newIdentity = newProfile.orgId || newProfile.email;
+  if (newIdentity) {
+    const existingAccounts = getAccounts().filter(a => a.name !== name);
+    const existingProfiles = await Promise.all(existingAccounts.map(async (a) => {
+      const existingCreds = readCredentials(a.configDir);
+      if (!existingCreds.token) return { ...a, identity: null, profile: null };
+      const profile = await fetchProfile(existingCreds.token);
+      return { ...a, identity: profile.orgId || profile.email, profile };
+    }));
+
+    const duplicate = existingProfiles.find(a => a.identity && a.identity === newIdentity);
+    if (duplicate) {
+      removeAccount(name);
+      return { ok: false, reason: 'duplicate', configDir, profile: newProfile, duplicateName: duplicate.name };
+    }
+  }
+
+  return { ok: true, configDir, profile: newProfile };
+}
+
 async function cmdAdd(args) {
   const name = args[0];
   if (!name) {
@@ -115,75 +206,28 @@ async function cmdAdd(args) {
   }
 
   try {
-    const configDir = addAccount(name);
-    console.log(`Account "${name}" registered.`);
-    console.log(`Config directory: ${configDir}`);
-    console.log('');
-    console.log('Opening browser for login...');
-    console.log('');
+    const result = await registerAndAuth(name);
 
-    // Use `claude auth login` for non-interactive browser-based OAuth.
-    // Strip CLAUDECODE env var so this works when called from inside a Claude Code session.
-    const authEnv = { ...process.env, CLAUDE_CONFIG_DIR: configDir };
-    delete authEnv.CLAUDECODE;
-
-    await new Promise((resolve) => {
-      const child = spawn('claude', ['auth', 'login'], {
-        env: authEnv,
-        stdio: 'inherit',
-      });
-
-      child.on('close', () => resolve());
-      child.on('error', (err) => {
-        console.error(`Failed to launch Claude Code: ${err.message}`);
-        console.error('Make sure "claude" is installed and in your PATH.');
-        resolve();
-      });
-    });
-
-    // Verify credentials were saved
-    const creds = readCredentials(configDir);
-    if (!creds.token) {
-      console.log('');
-      console.log(`Warning: No credentials found for "${name}".`);
-      console.log(`You can login later by running: CLAUDE_CONFIG_DIR="${configDir}" claude auth login`);
-      return;
-    }
-
-    console.log('');
-    console.log(`Account "${name}" authenticated. Checking for duplicates...`);
-
-    // Duplicate detection: identity is the ORGANIZATION, not the email.
-    // One email can own multiple orgs — e.g. an enterprise email that, per
-    // company policy, has both an enterprise org and a personal Max plan org —
-    // each a distinct subscription with its own quota. We key on
-    // organization.uuid; only when org info is unavailable do we fall back to
-    // email so older/edge tokens still get some duplicate protection.
-    const newProfile = await fetchProfile(creds.token);
-    const newIdentity = newProfile.orgId || newProfile.email;
-    if (newIdentity) {
-      const existingAccounts = getAccounts().filter(a => a.name !== name);
-      const existingProfiles = await Promise.all(existingAccounts.map(async (a) => {
-        const existingCreds = readCredentials(a.configDir);
-        if (!existingCreds.token) return { ...a, identity: null, profile: null };
-        const profile = await fetchProfile(existingCreds.token);
-        return { ...a, identity: profile.orgId || profile.email, profile };
-      }));
-
-      const duplicate = existingProfiles.find(a => a.identity && a.identity === newIdentity);
-      if (duplicate) {
-        const label = formatOrgLabel(newProfile);
-        console.error(`\nError: "${name}" (${label}) is the same organization as "${duplicate.name}".`);
+    if (!result.ok) {
+      if (result.reason === 'no-credentials') {
+        console.log('');
+        console.log(`Warning: No credentials found for "${name}".`);
+        console.log(`You can login later by running: CLAUDE_CONFIG_DIR="${result.configDir}" claude auth login`);
+        return;
+      }
+      if (result.reason === 'duplicate') {
+        const label = formatOrgLabel(result.profile);
+        console.error(`\nError: "${name}" (${label}) is the same organization as "${result.duplicateName}".`);
         console.error('Each account must be a different Claude organization (org).');
         console.error('Tip: if you meant a different org under the same email, pick that org in the browser sign-in.');
-        console.error(`Removing "${name}"...`);
-        removeAccount(name);
+        console.error(`Removed "${name}".`);
         process.exit(1);
       }
+      process.exit(1);
     }
 
     console.log(`Account "${name}" added successfully.`);
-    const addedLabel = formatOrgLabel(newProfile);
+    const addedLabel = formatOrgLabel(result.profile);
     if (addedLabel) console.log(`Identity: ${addedLabel}`);
   } catch (err) {
     console.error(`Error: ${err.message}`);
@@ -439,33 +483,59 @@ async function cmdStatus() {
     const best = pickBestAccount(withUsage);
     const bestName = best?.account?.name;
 
-    for (const account of withUsage) {
+    // Sort by priority (unranked last), then name, for a stable dashboard.
+    const ordered = [...withUsage].sort((a, b) => {
+      const ap = a.priority ?? Infinity;
+      const bp = b.priority ?? Infinity;
+      if (ap !== bp) return ap - bp;
+      return a.name.localeCompare(b.name);
+    });
+
+    const columns = [
+      { header: 'Account', width: 16, align: 'left' },
+      { header: 'Email · Org [tier]', width: 26, align: 'left' },
+      { header: 'Priority', width: 8, align: 'center' },
+      { header: '5-hour', width: 13, align: 'left' },
+      { header: '7-day', width: 7, align: 'left' },
+      { header: 'Resets', width: 14, align: 'left' },
+    ];
+
+    const rows = ordered.map((account) => {
       const isBest = account.name === bestName;
-      const marker = isBest ? ' <-- best' : '';
-      const userInfo = formatUserInfo(profileMap[account.name] || {});
-      const priLabel = account.priority != null ? ` (priority: ${account.priority})` : '';
+      const acctCell = account.name + (isBest ? '\n← best' : '');
+      const identity = formatAccountIdentity(profileMap[account.name] || {});
+      const priCell = account.priority != null ? String(account.priority) : '—';
+      const u = account.usage;
 
-      console.log(`  ${account.name}${userInfo}${priLabel}${marker}`);
-
-      if (account.usage.error) {
-        console.log(`    Usage: error (${account.usage.error})`);
-      } else if (account.usage.meterType === 'spend') {
-        renderSpendUsage(account.usage);
+      let fiveHour, sevenDay, resets;
+      if (u.error) {
+        fiveHour = '⚠️ error';
+        sevenDay = '—';
+        resets = String(u.error);
+      } else if (u.meterType === 'spend') {
+        const used = formatSpendAmount(u.spendUsedMinor, u.spendCurrency, u.spendExponent);
+        if (u.spendLimitMinor == null) {
+          fiveHour = `spend: unlimited (${used})`;
+        } else {
+          const limit = formatSpendAmount(u.spendLimitMinor, u.spendCurrency, u.spendExponent);
+          fiveHour = `spend ${u.spendPercent}% (${used} / ${limit})`;
+        }
+        sevenDay = '—';
+        resets = u.spendResetsAt ? formatAbsoluteReset(u.spendResetsAt) : '—';
       } else {
-        const sessionBar = makeBar(account.usage.sessionPercent);
-        const weeklyBar = makeBar(account.usage.weeklyPercent);
-        console.log(`    5-hour:  ${sessionBar} ${account.usage.sessionPercent}%`);
-        console.log(`    7-day:   ${weeklyBar} ${account.usage.weeklyPercent}%`);
-
-        if (account.usage.sessionResetsAt) {
-          console.log(`    Session resets: ${formatResetTime(account.usage.sessionResetsAt)}`);
-        }
-        if (account.usage.weeklyResetsAt) {
-          console.log(`    Weekly resets:  ${formatResetTime(account.usage.weeklyResetsAt)}`);
-        }
+        fiveHour = `${usageDot(u.sessionPercent)} ${u.sessionPercent}%`;
+        sevenDay = `${usageDot(u.weeklyPercent)} ${u.weeklyPercent}%`;
+        const parts = [];
+        if (u.sessionResetsAt) parts.push(`session ${shortDur(u.sessionResetsAt)}`);
+        if (u.weeklyResetsAt) parts.push(`weekly ${shortDur(u.weeklyResetsAt, true)}`);
+        resets = parts.length ? parts.join(' · ') : '—';
       }
-      console.log('');
-    }
+
+      return [acctCell, identity, priCell, fiveHour, sevenDay, resets];
+    });
+
+    console.log(makeTable(columns, rows));
+    console.log('');
   }
 
   if (unauthenticated.length > 0) {
@@ -891,6 +961,269 @@ async function cmdSetPriority(priorityArgs) {
       setAccountPriority(name, priority);
       console.log(`Priority for "${name}" set to ${priority}.`);
     }
+  } catch (err) {
+    console.error(`Error: ${err.message}`);
+    process.exit(1);
+  }
+}
+
+// ─── Shell alias helpers (route `claude` -> `claude-nonstop`) ────────────────
+
+/** Best-guess interactive shell rc file for the current user. */
+function detectShellRc() {
+  const shell = process.env.SHELL || '';
+  if (shell.includes('zsh')) return join(homedir(), '.zshrc');
+  if (shell.includes('bash')) return join(homedir(), '.bashrc');
+  // macOS default shell is zsh.
+  return join(homedir(), '.zshrc');
+}
+
+/** Display path with $HOME collapsed to ~ for friendlier messages. */
+function tildify(p) {
+  const home = homedir();
+  return p.startsWith(home) ? `~${p.slice(home.length)}` : p;
+}
+
+/** True if an active (non-commented) `alias claude=...claude-nonstop` line exists. */
+function claudeAliasPresent(rcPath) {
+  if (!existsSync(rcPath)) return false;
+  return readFileSync(rcPath, 'utf-8').split('\n').some((line) => {
+    const t = line.trim();
+    if (t.startsWith('#')) return false;
+    return /^alias\s+claude=.*claude-nonstop/.test(t);
+  });
+}
+
+/**
+ * Append `alias claude='claude-nonstop'` to the shell rc so that typing
+ * `claude` in an interactive shell routes through account switching. This is
+ * safe: claude-nonstop spawns the real `claude` binary via PATH (not the
+ * alias), and aliases only affect interactive shells, never scripts.
+ * Returns 'added' or 'already-present'.
+ */
+function ensureClaudeAlias(rcPath) {
+  if (claudeAliasPresent(rcPath)) return 'already-present';
+  const block = `\n# Added by claude-nonstop onboard — route \`claude\` through account switching\nalias claude='claude-nonstop'\n`;
+  appendFileSync(rcPath, block);
+  return 'added';
+}
+
+// ─── Onboard (guided multi-account setup, priority-ordered) ──────────────────
+
+/**
+ * Guided, priority-ordered multi-account onboarding.
+ *
+ * Walks the user through adding accounts one at a time from priority 1 to N.
+ * It deliberately does NOT ask for an organization name — the org is chosen in
+ * the browser during sign-in, and most users don't know their org name. It asks
+ * once up front whether any account is enterprise/SSO so it can tailor the
+ * reminders, and after every successful sign-in it reminds the user to LOG OUT
+ * of the claude.ai browser tab before the next account — otherwise the next
+ * OAuth silently reuses the current session and the user can't pick a different
+ * account (or, for enterprise, re-choose the organization).
+ */
+async function cmdOnboard() {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const ask = (q) => new Promise((resolve) => rl.question(q, (a) => resolve(a.trim())));
+  const isYes = (a) => ['y', 'yes'].includes(a.toLowerCase());
+  const isNo = (a) => ['n', 'no'].includes(a.toLowerCase());
+
+  try {
+    console.log('claude-nonstop — guided multi-account onboarding');
+    console.log('Accounts are added in PRIORITY ORDER (priority 1 = most preferred).');
+    console.log('');
+
+    // Offer to anchor the already-authenticated default account at priority 1.
+    let startPriority = 1;
+    const def = getAccounts().find(a => a.configDir === DEFAULT_CLAUDE_DIR);
+    if (def && readCredentials(def.configDir).token) {
+      const ans = await ask(`Found existing account "${def.name}". Make it priority 1? [Y/n] `);
+      if (ans === '' || isYes(ans)) {
+        setAccountPriority(def.name, 1);
+        console.log(`  "${def.name}" set to priority 1.`);
+        startPriority = 2;
+      }
+    }
+
+    // Ask once, up front, whether any account is enterprise/SSO.
+    const enterprise = isYes(await ask('Will any account be an enterprise / SSO account? [y/N] '));
+
+    // Offer the `claude` -> `claude-nonstop` alias so account switching kicks in
+    // automatically whenever the user starts a Claude Code session.
+    const rcPath = detectShellRc();
+    const aliasAns = await ask(`Add \`alias claude='claude-nonstop'\` to ${tildify(rcPath)} so \`claude\` always uses account switching? [Y/n] `);
+    if (aliasAns === '' || isYes(aliasAns)) {
+      const outcome = ensureClaudeAlias(rcPath);
+      if (outcome === 'already-present') {
+        console.log('  Alias already present — skipping.');
+      } else {
+        console.log(`  Added. Run \`source ${tildify(rcPath)}\` or open a new terminal for it to take effect.`);
+      }
+    }
+
+    const count = parseInt(await ask('How many accounts do you want to add now? '), 10);
+    if (!Number.isInteger(count) || count < 1) {
+      console.error('Error: enter a positive whole number.');
+      process.exit(1);
+    }
+
+    console.log('');
+    if (enterprise) {
+      console.log('Enterprise/SSO: you will choose the organization in the browser for each sign-in.');
+    }
+    console.log('After each sign-in you will be reminded to LOG OUT of the claude.ai tab before');
+    console.log('the next account, so each account can be a different login.');
+    console.log('');
+
+    for (let i = 0; i < count; i++) {
+      const priority = startPriority + i;
+      console.log(`──────── Priority ${priority} ────────`);
+
+      let name = '';
+      while (!name) {
+        const candidate = await ask(`Profile name for priority ${priority} (letters, numbers, -, _): `);
+        try {
+          validateAccountName(candidate);
+        } catch (err) {
+          console.error(`  ${err.message}`);
+          continue;
+        }
+        if (getAccounts().some(a => a.name === candidate)) {
+          console.error(`  Account "${candidate}" already exists — pick another name.`);
+          continue;
+        }
+        name = candidate;
+      }
+
+      const email = await ask('Login email (optional — press Enter to skip): ');
+
+      console.log('');
+      console.log(`A browser will open to sign in for priority ${priority} ("${name}").`);
+      console.log('Sign in as the account you want at this priority.');
+      if (enterprise) console.log('When prompted, choose the correct organization.');
+      await ask('Press Enter to open the browser...');
+
+      const result = await registerAndAuth(name, { email: email || undefined });
+
+      if (!result.ok) {
+        if (result.reason === 'duplicate') {
+          const label = formatOrgLabel(result.profile);
+          console.error(`  "${name}" (${label}) is the same organization as "${result.duplicateName}". Removed it.`);
+          console.error('  If you meant a different account/org, LOG OUT of claude.ai first, then retry.');
+        } else {
+          console.error(`  Sign-in did not complete for "${name}".`);
+          console.error(`  You can retry later with: claude-nonstop add ${name}`);
+        }
+        const retry = await ask('  Retry this priority now? [y/N] ');
+        if (isYes(retry)) { i--; }
+        console.log('');
+        continue;
+      }
+
+      setAccountPriority(name, priority);
+      const label = formatOrgLabel(result.profile);
+      console.log(`✅ "${name}" authenticated and set to priority ${priority}${label ? ` — ${label}` : ''}.`);
+
+      const last = i === count - 1;
+      if (!last) {
+        console.log('');
+        console.log('⚠️  BEFORE THE NEXT ACCOUNT: switch to your browser, open the claude.ai tab,');
+        console.log('   and LOG OUT (then close the tab). Otherwise the next sign-in reuses this');
+        console.log(`   session and you cannot choose a different account${enterprise ? ' or organization' : ''}.`);
+        let ready = '';
+        while (!isYes(ready)) {
+          ready = await ask('   Type "y" once you have logged out and are ready for the next account: ');
+          if (isNo(ready)) console.log('   Take your time — log out of the claude.ai tab first.');
+        }
+      }
+      console.log('');
+    }
+
+    console.log('Onboarding complete. Verify with: claude-nonstop status');
+    console.log('Then mirror your config to every account with: claude-nonstop consolidate');
+  } finally {
+    rl.close();
+  }
+}
+
+// ─── Consolidate (mirror default config into other accounts) ─────────────────
+
+async function cmdConsolidate(consolidateArgs) {
+  let from = 'default';
+  let dryRun = false;
+  const only = [];
+  const components = new Set(COMPONENTS);
+
+  const skipFlags = {
+    '--no-skills': 'skills',
+    '--no-plugins': 'plugins',
+    '--no-claude-md': 'claudeMd',
+    '--no-mcp': 'mcp',
+    '--no-settings': 'settings',
+  };
+
+  for (let i = 0; i < consolidateArgs.length; i++) {
+    const a = consolidateArgs[i];
+    if (a === '--from') {
+      from = consolidateArgs[++i];
+      if (!from) {
+        console.error('Error: --from requires an account name.');
+        process.exit(1);
+      }
+    } else if (a === '--dry-run' || a === '-n') {
+      dryRun = true;
+    } else if (skipFlags[a]) {
+      components.delete(skipFlags[a]);
+    } else if (a === '--help' || a === '-h') {
+      console.log(`Usage: claude-nonstop consolidate [accounts...] [options]
+
+Mirror a source account's config into other account profiles so every account
+behaves identically. Skills, plugins, and CLAUDE.md are symlinked (single source
+of truth); MCP servers and settings (permissions, hooks, env) are copied.
+Only the mcpServers block is read from the source's .claude.json — OAuth
+identity, history, and per-service auth stay isolated per account.
+
+Arguments:
+  [accounts...]     Limit to these target accounts (default: all non-default)
+
+Options:
+  --from <name>     Source account to mirror (default: default)
+  --dry-run, -n     Show what would change without writing
+  --no-skills       Skip the skills symlink
+  --no-plugins      Skip the plugins symlink
+  --no-claude-md    Skip the CLAUDE.md symlink
+  --no-mcp          Skip copying MCP servers
+  --no-settings     Skip merging settings.json`);
+      return;
+    } else if (a.startsWith('-')) {
+      console.error(`Unknown flag: ${a}`);
+      process.exit(1);
+    } else {
+      only.push(a);
+    }
+  }
+
+  try {
+    const result = consolidateAccounts({
+      from,
+      only: only.length ? only : null,
+      components: [...components],
+      dryRun,
+    });
+
+    if (result.targets.length === 0) {
+      console.log('No target accounts to consolidate (need at least one non-default account).');
+      return;
+    }
+
+    console.log(`${dryRun ? '[dry-run] ' : ''}Consolidating from "${result.source}" into: ${result.targets.join(', ')}\n`);
+    for (const r of result.reports) {
+      console.log(`  ${r.account}`);
+      for (const [comp, info] of Object.entries(r.components)) {
+        console.log(`    ${comp.padEnd(9)} ${info.action}`);
+      }
+    }
+    console.log(`\n${dryRun ? 'Dry run complete — no changes made.' : 'Consolidation complete.'}`);
   } catch (err) {
     console.error(`Error: ${err.message}`);
     process.exit(1);
@@ -1604,6 +1937,8 @@ Usage:
 Commands:
   status               Show usage with progress bars and reset times
   add <name>           Add a new Claude account
+  onboard              Guided multi-account setup in priority order (asks about
+                         enterprise/SSO; reminds you to log out between sign-ins)
   remove <name>        Remove an account
   list                 List accounts with auth status
   reauth               Re-authenticate expired accounts
@@ -1617,6 +1952,9 @@ Commands:
                          use --unset      Revert to default ~/.claude
                          use              Show current active account
   set-priority <name> <n>  Set account priority (1 = highest). Use "clear" to remove.
+  consolidate [accts]  Mirror default's MCP/skills/plugins/settings into other accounts
+                         (skills/plugins/CLAUDE.md symlinked; MCP + settings copied)
+                         Run \`consolidate --help\` for flags (--from, --dry-run, --no-*)
   setup                Configure Slack remote access
   webhook              Webhook service management
   hooks                Hook management
@@ -1652,33 +1990,40 @@ function formatOrgLabel({ email, orgName, orgType } = {}) {
   return [email, org].filter(Boolean).join(' · ');
 }
 
-function makeBar(percent, width = 20) {
-  const filled = Math.round((percent / 100) * width);
-  const empty = width - filled;
-  const bar = '\u2588'.repeat(filled) + '\u2591'.repeat(empty);
-
-  if (percent >= 95) return `\x1b[31m${bar}\x1b[0m`; // Red
-  if (percent >= 70) return `\x1b[33m${bar}\x1b[0m`; // Yellow
-  return `\x1b[32m${bar}\x1b[0m`; // Green
+/** Traffic-light dot for a window utilization percent. */
+function usageDot(percent) {
+  if (percent == null) return '';
+  if (percent >= 90) return '\ud83d\udd34';
+  if (percent >= 70) return '\ud83d\udfe1';
+  return '\ud83d\udfe2';
 }
 
-function formatResetTime(isoString) {
-  try {
-    const date = new Date(isoString);
-    const now = new Date();
-    const diffMs = date.getTime() - now.getTime();
-
-    if (diffMs <= 0) return 'now';
-
-    const hours = Math.floor(diffMs / (1000 * 60 * 60));
-    const minutes = Math.floor((diffMs % (1000 * 60 * 60)) / (1000 * 60));
-
-    if (hours > 0) return `in ${hours}h ${minutes}m`;
-    return `in ${minutes}m`;
-  } catch {
-    return isoString;
-  }
+/** Short relative duration until an ISO timestamp, e.g. "3h 7m" (or "142h" hours-only). */
+function shortDur(iso, hoursOnly = false) {
+  if (!iso) return null;
+  const ms = new Date(iso).getTime() - Date.now();
+  if (isNaN(ms)) return null;
+  if (ms <= 0) return 'now';
+  const h = Math.floor(ms / 3_600_000);
+  const m = Math.floor((ms % 3_600_000) / 60_000);
+  if (hoursOnly) return `${h}h`;
+  return h > 0 ? `${h}h ${m}m` : `${m}m`;
 }
+
+/**
+ * Compact account identity for the dashboard, e.g. "alice@example.com \u00b7 Acme
+ * [enterprise]" or "bob@example.com [max]". Drops the auto-generated
+ * "<email>'s Organization" name since it adds no information.
+ */
+function formatAccountIdentity({ email, orgName, orgType } = {}) {
+  const tier = orgType ? orgType.replace(/^claude_/, '') : '';
+  const auto = email ? `${email}'s Organization` : '';
+  let s = email || '';
+  if (orgName && orgName !== auto) s += ` \u00b7 ${orgName}`;
+  if (tier) s += ` [${tier}]`;
+  return s.trim() || '\u2014';
+}
+
 
 /**
  * Render an absolute reset datetime in US Pacific time. The monthly spend reset
@@ -1724,23 +2069,3 @@ function formatSpendAmount(amountMinor, currency = 'USD', exponent = 2) {
   }
 }
 
-/**
- * Render usage for a spend-metered (Enterprise usage-based) account: a dollar
- * bar of spend-against-cap plus the locally-computed monthly reset. A null
- * limit means the org has no spend cap (unlimited).
- */
-function renderSpendUsage(usage) {
-  const { spendUsedMinor, spendLimitMinor, spendCurrency, spendExponent, spendPercent, spendResetsAt } = usage;
-  const used = formatSpendAmount(spendUsedMinor, spendCurrency, spendExponent);
-
-  if (spendLimitMinor == null) {
-    console.log(`    spend:   unlimited (${used} used)`);
-    return;
-  }
-
-  const limit = formatSpendAmount(spendLimitMinor, spendCurrency, spendExponent);
-  console.log(`    spend:   ${makeBar(spendPercent)} ${spendPercent}%  (${used} / ${limit})`);
-  if (spendResetsAt) {
-    console.log(`    Resets:  ${formatAbsoluteReset(spendResetsAt)} (computed)`);
-  }
-}
