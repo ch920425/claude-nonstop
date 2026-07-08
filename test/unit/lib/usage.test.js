@@ -91,6 +91,19 @@ describe('checkUsage', () => {
     assert.equal(result.error, null);
   });
 
+  it('applies nullish fallbacks for a legacy flat payload missing all fields', async () => {
+    // Legacy flat format with none of the utilization/reset fields present.
+    // Reaches the legacy branch (five_hour/seven_day both undefined) and
+    // exercises the `?? 0` / `?? null` fallbacks there.
+    globalThis.fetch = async () => ({ ok: true, json: async () => ({}) });
+    const result = await checkUsage('sk-ant-oat01-test');
+    assert.equal(result.sessionPercent, 0);
+    assert.equal(result.weeklyPercent, 0);
+    assert.equal(result.sessionResetsAt, null);
+    assert.equal(result.weeklyResetsAt, null);
+    assert.equal(result.error, null);
+  });
+
   it('returns error for HTTP errors', async () => {
     globalThis.fetch = async () => ({
       ok: false,
@@ -197,6 +210,13 @@ describe('parseScopedModelLimit', () => {
   it('normalizes a fractional percent and tolerates a null reset', () => {
     const data = { limits: [{ kind: 'weekly_scoped', percent: 0.42, scope: { model: { display_name: 'Fable' } } }] };
     assert.deepEqual(parseScopedModelLimit(data, 'Fable'), { percent: 42, resetsAt: null });
+  });
+
+  it('defaults percent to 0 when a matched Fable entry omits percent', () => {
+    // A matched weekly_scoped entry with no `percent` field exercises the
+    // `entry.percent ?? 0` fallback: the window exists but reports no usage yet.
+    const data = { limits: [{ kind: 'weekly_scoped', resets_at: '2026-07-12T19:00:00Z', scope: { model: { display_name: 'Fable' } } }] };
+    assert.deepEqual(parseScopedModelLimit(data, 'Fable'), { percent: 0, resetsAt: '2026-07-12T19:00:00Z' });
   });
 
   it('ignores non-weekly_scoped entries that name the model', () => {
@@ -325,6 +345,28 @@ describe('checkUsage — spend-metered (Enterprise) accounts', () => {
     assert.equal(r.spendUsedMinor, 150000);
   });
 
+  it('falls back to null currency/exponent and drops a non-number spend.percent', async () => {
+    // spend block with numeric used/limit amounts but no currency/exponent on
+    // either side and a non-number percent. Exercises the final `?? null`
+    // fallback on currency (line 111) and exponent (line 112) and the
+    // `typeof spend.percent === 'number' ? ... : null` false branch (line 113).
+    stub(enterprisePayload({
+      spend: {
+        used: { amount_minor: 30000 },
+        limit: { amount_minor: 100000 },
+        percent: 'n/a',
+      },
+    }));
+    const r = await checkUsage('sk-ant-oat01-ent');
+    assert.equal(r.meterType, 'spend');
+    assert.equal(r.spendUsedMinor, 30000);
+    assert.equal(r.spendLimitMinor, 100000);
+    assert.equal(r.spendCurrency, null);   // no currency on used or limit
+    assert.equal(r.spendExponent, null);   // no exponent on used or limit
+    // percent is computed from used/limit (30000/100000 = 30), reported percent ignored
+    assert.equal(r.spendPercent, 30);
+  });
+
   it('carries a non-USD currency and non-2 exponent through', async () => {
     stub(enterprisePayload({
       spend: {
@@ -346,6 +388,26 @@ describe('checkUsage — spend-metered (Enterprise) accounts', () => {
     assert.equal(r.spendUsedMinor, 64913);   // from used_credits
     assert.equal(r.spendLimitMinor, 100000); // from monthly_limit
     assert.equal(r.spendPercent, 65);
+  });
+
+  it('applies extra_usage nullish fallbacks when currency/decimal_places/utilization are absent', async () => {
+    // extra_usage is the meter (no spend block) and it is missing the optional
+    // currency, decimal_places, and utilization fields. This exercises the
+    // `extra.currency ?? null`, the non-number decimal_places branch, and — with
+    // used_credits also absent so no ratio can be computed — the
+    // `reportedPercent ?? 0` fallback in the percent computation.
+    stub({
+      five_hour: null,
+      seven_day: null,
+      extra_usage: { is_enabled: true, monthly_limit: 100000 },
+    });
+    const r = await checkUsage('sk-ant-oat01-ent');
+    assert.equal(r.meterType, 'spend');
+    assert.equal(r.spendLimitMinor, 100000);
+    assert.equal(r.spendUsedMinor, null);      // used_credits absent
+    assert.equal(r.spendCurrency, null);       // extra.currency ?? null
+    assert.equal(r.spendExponent, null);       // decimal_places not a number -> null
+    assert.equal(r.spendPercent, 0);           // reportedPercent ?? 0 -> normalizePercent(0)
   });
 
   it('stays window-metered when extra_usage is disabled and no spend block', async () => {
@@ -468,6 +530,19 @@ describe('fetchProfile', () => {
 
     const result = await fetchProfile('sk-ant-oat01-test');
     assert.equal(result.name, 'Display Name');
+  });
+
+  it('returns null name and email when the account has neither', async () => {
+    // account present but with no full_name, display_name, or email — exercises
+    // the final `|| null` fallbacks for both name and email.
+    globalThis.fetch = async () => ({
+      ok: true,
+      json: async () => ({ account: { uuid: 'acct-x' } }),
+    });
+    const r = await fetchProfile('sk-ant-oat01-test');
+    assert.equal(r.name, null);
+    assert.equal(r.email, null);
+    assert.equal(r.accountUuid, 'acct-x');
   });
 
   it('extracts organization identity (uuid, name, type) and account uuid', async () => {

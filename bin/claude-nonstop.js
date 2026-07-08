@@ -15,6 +15,7 @@ import { addAccount, removeAccount, getAccounts, ensureDefaultAccount, validateA
 import { readCredentials, isTokenExpired, deleteKeychainEntry } from '../lib/keychain.js';
 import { checkAllUsage, checkUsage, fetchProfile } from '../lib/usage.js';
 import { pickBestAccount, pickByPriority } from '../lib/scorer.js';
+import { formatStatusReport } from '../lib/status-format.js';
 import { run } from '../lib/runner.js';
 import { reauthAccount, reauthExpiredAccounts, silentRefresh } from '../lib/reauth.js';
 import { isMacOS } from '../lib/platform.js';
@@ -404,9 +405,14 @@ async function cmdStatus() {
   const authenticated = accountsWithTokens.filter(a => a.token);
   const unauthenticated = accountsWithTokens.filter(a => !a.token);
 
+  let withUsage = [];
+  let bestName;
+  let userInfoMap = {};
+
   if (authenticated.length > 0) {
     // Fetch usage and profiles in parallel
-    let [withUsage, profiles] = await Promise.all([
+    let profiles;
+    [withUsage, profiles] = await Promise.all([
       checkAllUsage(authenticated),
       Promise.all(authenticated.map(a => fetchProfile(a.token))),
     ]);
@@ -437,56 +443,22 @@ async function cmdStatus() {
 
     // Find best account for display
     const best = pickBestAccount(withUsage);
-    const bestName = best?.account?.name;
+    bestName = best?.account?.name;
 
-    // Render in a deterministic order: by priority ascending (1 = highest),
-    // accounts without a priority last, ties broken by name. This keeps the
-    // table stable across runs regardless of config.json insertion order or
-    // which account happens to be "best".
-    const ordered = [...withUsage].sort((a, b) => {
-      const pa = a.priority ?? Number.POSITIVE_INFINITY;
-      const pb = b.priority ?? Number.POSITIVE_INFINITY;
-      if (pa !== pb) return pa - pb;
-      return a.name.localeCompare(b.name);
-    });
-
-    for (const account of ordered) {
-      const isBest = account.name === bestName;
-      const marker = isBest ? ' <-- best' : '';
-      const userInfo = formatUserInfo(profileMap[account.name] || {});
-      const priLabel = account.priority != null ? ` (priority: ${account.priority})` : '';
-
-      console.log(`  ${account.name}${userInfo}${priLabel}${marker}`);
-
-      if (account.usage.error) {
-        console.log(`    Usage: error (${account.usage.error})`);
-      } else if (account.usage.meterType === 'spend') {
-        renderSpendUsage(account.usage);
-      } else {
-        const u = account.usage;
-        // Uniform window-account rows: always 5-hour, 7-day, and Fable, each as
-        // "<bar> <pct>% (resets <datetime>)". A missing reset renders "(resets —)"
-        // so the columns stay aligned and the table looks the same every run.
-        // Fable falls back to "—" when the account reports no per-model cap.
-        console.log(`    5-hour:  ${makeBar(u.sessionPercent)} ${padPct(u.sessionPercent)} (resets ${resetOrDash(u.sessionResetsAt)})`);
-        console.log(`    7-day:   ${makeBar(u.weeklyPercent)} ${padPct(u.weeklyPercent)} (resets ${resetOrDash(u.weeklyResetsAt)})`);
-        if (u.fablePercent != null) {
-          console.log(`    Fable:   ${makeBar(u.fablePercent)} ${padPct(u.fablePercent)} (resets ${resetOrDash(u.fableResetsAt)})`);
-        } else {
-          console.log(`    Fable:   ${makeBar(0)} ${'—'.padStart(4)} (no per-model cap)`);
-        }
-      }
-      console.log('');
-    }
+    // Pre-format each account's identity string in bin (formatUserInfo depends on
+    // the profile payload shape; the render module stays profile-agnostic).
+    userInfoMap = Object.fromEntries(
+      authenticated.map((a) => [a.name, formatUserInfo(profileMap[a.name] || {})])
+    );
   }
 
-  if (unauthenticated.length > 0) {
-    console.log('  Not authenticated:');
-    for (const account of unauthenticated) {
-      console.log(`    ${account.name} (${account.configDir})`);
-    }
-    console.log('');
-  }
+  const report = formatStatusReport({
+    accounts: withUsage,     // each item has { name, priority, usage }
+    bestName,                // best?.account?.name (unchanged)
+    profileMap: userInfoMap, // name -> pre-formatted userInfo string
+    unauthenticated,         // [{ name, configDir }, ...]
+  });
+  if (report) console.log(report);
 }
 
 async function cmdRun(claudeArgs) {
@@ -1664,94 +1636,6 @@ function formatOrgLabel({ email, orgName, orgType } = {}) {
   return [email, org].filter(Boolean).join(' · ');
 }
 
-function makeBar(percent, width = 20) {
-  const filled = Math.round((percent / 100) * width);
-  const empty = width - filled;
-  const bar = '\u2588'.repeat(filled) + '\u2591'.repeat(empty);
-
-  if (percent >= 95) return `\x1b[31m${bar}\x1b[0m`; // Red
-  if (percent >= 70) return `\x1b[33m${bar}\x1b[0m`; // Yellow
-  return `\x1b[32m${bar}\x1b[0m`; // Green
-}
-
-/**
- * Right-align a percentage to a fixed width so meter values line up in the
- * status table (e.g. "  0%", " 33%", "100%").
- */
-function padPct(percent) {
-  return `${percent}%`.padStart(4);
-}
-
-/**
- * Absolute reset datetime for the status table, or an em dash when the API did
- * not report one (some accounts return null session resets). Keeps every meter
- * row the same shape.
- */
-function resetOrDash(isoString) {
-  return isoString ? formatAbsoluteReset(isoString) : '—';
-}
-
-/**
- * Render an absolute reset datetime in US Pacific time. The monthly spend reset
- * is a fixed UTC instant (00:00 on the 1st), which the claude.ai UI shows in
- * Pacific — 5:00 PM PDT in summer, 4:00 PM PST in winter. Using a real IANA
- * zone (not a fixed offset) keeps the DST abbreviation correct year-round.
- * e.g. "Jun 30, 5:00 PM PDT".
- */
-function formatAbsoluteReset(isoString) {
-  try {
-    const date = new Date(isoString);
-    if (isNaN(date.getTime())) return isoString;
-    return new Intl.DateTimeFormat('en-US', {
-      timeZone: 'America/Los_Angeles',
-      month: 'short', day: 'numeric',
-      hour: 'numeric', minute: '2-digit',
-      timeZoneName: 'short',
-    }).format(date);
-  } catch {
-    return isoString;
-  }
-}
-
-/**
- * Format a minor-unit amount (e.g. cents) as a currency string using the
- * payload's own exponent, so non-USD / non-2-decimal currencies render right.
- * e.g. (64913, 'USD', 2) -> "$649.13"; (5000, 'JPY', 0) -> "¥5000".
- */
-function formatSpendAmount(amountMinor, currency = 'USD', exponent = 2) {
-  if (typeof amountMinor !== 'number') return '—';
-  const exp = typeof exponent === 'number' ? exponent : 2;
-  const major = amountMinor / Math.pow(10, exp);
-  try {
-    return new Intl.NumberFormat('en-US', {
-      style: 'currency',
-      currency: currency || 'USD',
-      minimumFractionDigits: exp,
-      maximumFractionDigits: exp,
-    }).format(major);
-  } catch {
-    // Unknown currency code — fall back to a plain number with the code.
-    return `${major.toFixed(exp)} ${currency || ''}`.trim();
-  }
-}
-
-/**
- * Render usage for a spend-metered (Enterprise usage-based) account: a dollar
- * bar of spend-against-cap plus the locally-computed monthly reset. A null
- * limit means the org has no spend cap (unlimited).
- */
-function renderSpendUsage(usage) {
-  const { spendUsedMinor, spendLimitMinor, spendCurrency, spendExponent, spendPercent, spendResetsAt } = usage;
-  const used = formatSpendAmount(spendUsedMinor, spendCurrency, spendExponent);
-
-  if (spendLimitMinor == null) {
-    console.log(`    spend:   unlimited (${used} used)`);
-    return;
-  }
-
-  const limit = formatSpendAmount(spendLimitMinor, spendCurrency, spendExponent);
-  console.log(`    spend:   ${makeBar(spendPercent)} ${spendPercent}%  (${used} / ${limit})`);
-  if (spendResetsAt) {
-    console.log(`    Resets:  ${formatAbsoluteReset(spendResetsAt)} (computed)`);
-  }
-}
+// makeBar, padPct, formatAbsoluteReset, formatSpendAmount, and the window/spend
+// rendering all live in lib/status-format.js now (pure, unit-tested). bin only
+// fetches data and prints formatStatusReport()'s output.

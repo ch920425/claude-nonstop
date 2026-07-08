@@ -7,11 +7,12 @@
     "claude-nonstop": "bin/claude-nonstop.js"
   },
   "scripts": {
-    "check": "node --check lib/*.js && node --check remote/*.cjs && node --check bin/claude-nonstop.js && node --check scripts/postinstall.js",
+    "check": "node --check lib/*.js && node --check remote/*.cjs && node --check bin/claude-nonstop.js && node --check scripts/*.js",
     "test": "node --test 'test/unit/**/*.test.js' 'test/unit/**/*.test.cjs'",
     "test:integration": "node --test 'test/integration/**/*.test.js'",
     "test:security": "node --test 'test/security/**/*.test.js'",
     "test:all": "node --test 'test/**/*.test.js' 'test/**/*.test.cjs'",
+    "status:verify": "node scripts/verify-status.js",
     "webhook": "node remote/start-webhook.cjs",
     "postinstall": "node scripts/postinstall.js"
   },
