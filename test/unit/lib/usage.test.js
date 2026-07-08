@@ -1,22 +1,26 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizePercent, checkUsage, fetchProfile, checkAllUsage, nextMonthlyResetUTC } from '../../../lib/usage.js';
+import { normalizePercent, normalizeLegacyUtilization, checkUsage, fetchProfile, checkAllUsage, nextMonthlyResetUTC, parseModelScopedLimit } from '../../../lib/usage.js';
 
 describe('normalizePercent', () => {
-  it('converts 0.5 fraction to 50%', () => {
-    assert.equal(normalizePercent(0.5), 50);
-  });
-
-  it('converts 0.72 fraction to 72%', () => {
-    assert.equal(normalizePercent(0.72), 72);
-  });
-
-  it('keeps 75 as 75 (already a percentage)', () => {
+  it('keeps 75 as 75 (percent scale)', () => {
     assert.equal(normalizePercent(75), 75);
   });
 
   it('keeps 100 as 100', () => {
     assert.equal(normalizePercent(100), 100);
+  });
+
+  it('treats 1 as 1% — NOT a 1.0 fraction meaning 100%', () => {
+    // Regression: the old fraction heuristic turned a genuine 1% utilization
+    // into 100%, making near-idle accounts look exhausted (observed 2026-07-07
+    // on two Max accounts reading 100% in status while /usage showed 1-2%).
+    assert.equal(normalizePercent(1), 1);
+  });
+
+  it('rounds sub-1% percent values instead of scaling them up', () => {
+    assert.equal(normalizePercent(0.4), 0);
+    assert.equal(normalizePercent(0.6), 1);
   });
 
   it('returns 0 for NaN', () => {
@@ -33,16 +37,36 @@ describe('normalizePercent', () => {
     assert.equal(normalizePercent(0), 0);
   });
 
-  it('handles 1.0 as 100%', () => {
-    assert.equal(normalizePercent(1.0), 100);
+  it('clamps negative values to 0', () => {
+    assert.equal(normalizePercent(-5), 0);
   });
 
-  it('rounds negative values', () => {
-    assert.equal(normalizePercent(-5), -5);
+  it('clamps values above 100 to 100', () => {
+    assert.equal(normalizePercent(109), 100);
+  });
+});
+
+describe('normalizeLegacyUtilization', () => {
+  it('converts 0.5 fraction to 50%', () => {
+    assert.equal(normalizeLegacyUtilization(0.5), 50);
   });
 
-  it('rounds fractional percentages', () => {
-    assert.equal(normalizePercent(0.333), 33);
+  it('converts 0.72 fraction to 72%', () => {
+    assert.equal(normalizeLegacyUtilization(0.72), 72);
+  });
+
+  it('handles 1.0 as 100% (legacy fraction scale)', () => {
+    assert.equal(normalizeLegacyUtilization(1.0), 100);
+  });
+
+  it('passes through values above 1 as percents', () => {
+    assert.equal(normalizeLegacyUtilization(75), 75);
+  });
+
+  it('returns 0 for 0 and non-numbers', () => {
+    assert.equal(normalizeLegacyUtilization(0), 0);
+    assert.equal(normalizeLegacyUtilization(NaN), 0);
+    assert.equal(normalizeLegacyUtilization(null), 0);
   });
 });
 
@@ -57,12 +81,12 @@ describe('checkUsage', () => {
     globalThis.fetch = originalFetch;
   });
 
-  it('parses new nested format', async () => {
+  it('parses new nested format (utilization is percent-scale, per live API)', async () => {
     globalThis.fetch = async () => ({
       ok: true,
       json: async () => ({
-        five_hour: { utilization: 0.42, resets_at: '2026-02-15T12:00:00Z' },
-        seven_day: { utilization: 0.75, resets_at: '2026-02-20T00:00:00Z' },
+        five_hour: { utilization: 42, resets_at: '2026-02-15T12:00:00Z' },
+        seven_day: { utilization: 75, resets_at: '2026-02-20T00:00:00Z' },
       }),
     });
 
@@ -126,8 +150,8 @@ describe('checkUsage', () => {
     globalThis.fetch = async () => ({
       ok: true,
       json: async () => ({
-        five_hour: { utilization: 0.42 },
-        seven_day: { utilization: 0.75 },
+        five_hour: { utilization: 42 },
+        seven_day: { utilization: 75 },
       }),
     });
     const r = await checkUsage('sk-ant-oat01-test');
@@ -136,6 +160,106 @@ describe('checkUsage', () => {
     assert.equal(r.spendLimitMinor, null);
     assert.equal(r.spendUsedMinor, null);
     assert.equal(r.spendResetsAt, null);
+  });
+
+  it('surfaces a per-model weekly_scoped limit from the limits array (e.g. Fable)', async () => {
+    // Real payload shape observed 2026-07-07: an account at only 59% blended
+    // weekly utilization whose Fable-scoped weekly limit had independently
+    // reached 100% (severity "critical", is_active true) — the actual
+    // constraint throttling that account's Fable requests.
+    globalThis.fetch = async () => ({
+      ok: true,
+      json: async () => ({
+        five_hour: { utilization: 11, resets_at: '2026-07-07T18:20:00Z' },
+        seven_day: { utilization: 59, resets_at: '2026-07-07T19:00:00Z' },
+        limits: [
+          { kind: 'session', group: 'session', percent: 11, severity: 'normal', resets_at: '2026-07-07T18:20:00Z', scope: null, is_active: false },
+          { kind: 'weekly_all', group: 'weekly', percent: 59, severity: 'normal', resets_at: '2026-07-07T19:00:00Z', scope: null, is_active: false },
+          { kind: 'weekly_scoped', group: 'weekly', percent: 100, severity: 'critical', resets_at: '2026-07-07T19:00:00Z', scope: { model: { id: null, display_name: 'Fable' }, surface: null }, is_active: true },
+        ],
+      }),
+    });
+
+    const result = await checkUsage('sk-ant-oat01-test');
+    assert.equal(result.weeklyPercent, 59);
+    assert.equal(result.modelLimitName, 'Fable');
+    assert.equal(result.modelLimitPercent, 100);
+    assert.equal(result.modelLimitActive, true);
+    assert.equal(result.modelLimitSeverity, 'critical');
+    assert.equal(result.modelLimitResetsAt, '2026-07-07T19:00:00Z');
+  });
+
+  it('leaves modelLimit fields null when limits has no model-scoped entry', async () => {
+    globalThis.fetch = async () => ({
+      ok: true,
+      json: async () => ({
+        five_hour: { utilization: 10 },
+        seven_day: { utilization: 20 },
+        limits: [
+          { kind: 'session', group: 'session', percent: 10, severity: 'normal', resets_at: null, scope: null, is_active: false },
+          { kind: 'weekly_all', group: 'weekly', percent: 20, severity: 'normal', resets_at: null, scope: null, is_active: false },
+        ],
+      }),
+    });
+
+    const result = await checkUsage('sk-ant-oat01-test');
+    assert.equal(result.modelLimitName, null);
+    assert.equal(result.modelLimitPercent, null);
+    assert.equal(result.modelLimitActive, false);
+  });
+
+  it('leaves modelLimit fields null when limits is absent entirely', async () => {
+    globalThis.fetch = async () => ({
+      ok: true,
+      json: async () => ({ five_hour: { utilization: 10 }, seven_day: { utilization: 20 } }),
+    });
+
+    const result = await checkUsage('sk-ant-oat01-test');
+    assert.equal(result.modelLimitName, null);
+    assert.equal(result.modelLimitPercent, null);
+  });
+});
+
+describe('parseModelScopedLimit', () => {
+  it('prefers the is_active entry when multiple weekly_scoped limits are present', () => {
+    const data = {
+      limits: [
+        { kind: 'weekly_scoped', percent: 50, severity: 'normal', resets_at: 'a', scope: { model: { display_name: 'Opus' } }, is_active: false },
+        { kind: 'weekly_scoped', percent: 80, severity: 'warning', resets_at: 'b', scope: { model: { display_name: 'Fable' } }, is_active: true },
+      ],
+    };
+    const result = parseModelScopedLimit(data);
+    assert.equal(result.modelLimitName, 'Fable');
+    assert.equal(result.modelLimitPercent, 80);
+    assert.equal(result.modelLimitActive, true);
+  });
+
+  it('ignores weekly_scoped entries with no model in scope', () => {
+    const data = {
+      limits: [
+        { kind: 'weekly_scoped', percent: 50, severity: 'normal', resets_at: null, scope: { model: null, surface: 'api' }, is_active: true },
+      ],
+    };
+    const result = parseModelScopedLimit(data);
+    assert.equal(result.modelLimitName, null);
+    assert.equal(result.modelLimitPercent, null);
+  });
+
+  it('ignores non-weekly_scoped kinds (session, weekly_all)', () => {
+    const data = {
+      limits: [
+        { kind: 'session', percent: 90, severity: 'normal', resets_at: null, scope: null, is_active: false },
+        { kind: 'weekly_all', percent: 95, severity: 'normal', resets_at: null, scope: null, is_active: false },
+      ],
+    };
+    const result = parseModelScopedLimit(data);
+    assert.equal(result.modelLimitName, null);
+  });
+
+  it('returns empty fields for missing/empty limits array', () => {
+    assert.equal(parseModelScopedLimit({}).modelLimitName, null);
+    assert.equal(parseModelScopedLimit({ limits: [] }).modelLimitName, null);
+    assert.equal(parseModelScopedLimit(null).modelLimitName, null);
   });
 });
 
@@ -284,8 +408,8 @@ describe('checkUsage — spend-metered (Enterprise) accounts', () => {
 
   it('stays window-metered when extra_usage is disabled and no spend block', async () => {
     stub({
-      five_hour: { utilization: 0.1 },
-      seven_day: { utilization: 0.2 },
+      five_hour: { utilization: 10 },
+      seven_day: { utilization: 20 },
       extra_usage: { is_enabled: false, monthly_limit: null, used_credits: 0 },
     });
     const r = await checkUsage('sk-ant-oat01-test');
@@ -486,8 +610,8 @@ describe('checkAllUsage', () => {
   it('checks all accounts in parallel and preserves order', async () => {
     // Use token to deterministically map to different data (avoids race on shared counter)
     const usageByToken = {
-      'sk-ant-oat01-a': { five_hour: { utilization: 0.20 }, seven_day: { utilization: 0.10 } },
-      'sk-ant-oat01-b': { five_hour: { utilization: 0.60 }, seven_day: { utilization: 0.40 } },
+      'sk-ant-oat01-a': { five_hour: { utilization: 20 }, seven_day: { utilization: 10 } },
+      'sk-ant-oat01-b': { five_hour: { utilization: 60 }, seven_day: { utilization: 40 } },
     };
 
     globalThis.fetch = async (_url, opts) => {
