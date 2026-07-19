@@ -14,6 +14,14 @@ import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { addAccount, removeAccount, getAccounts, ensureDefaultAccount, validateAccountName, setAccountPriority, clearAccountPriority, CONFIG_DIR, DEFAULT_CLAUDE_DIR } from '../lib/config.js';
 import { consolidateAccounts, COMPONENTS } from '../lib/consolidate.js';
+import {
+  loadStrict,
+  saveStrict,
+  mergeOwnedHookMatchers,
+  removeOwnedHooks,
+  SettingsParseError,
+  ProtectedKeysError,
+} from '../lib/settings-io.js';
 import { makeTable } from '../lib/table.js';
 import { readCredentials, isTokenExpired, deleteKeychainEntry } from '../lib/keychain.js';
 import { checkAllUsage, checkUsage, fetchProfile } from '../lib/usage.js';
@@ -30,8 +38,17 @@ const PROJECT_ROOT = join(__dirname, '..');
 const args = process.argv.slice(2);
 const command = args[0];
 
-// Auto-detect default account once at startup
-ensureDefaultAccount();
+// Auto-detect default account once at startup. A corrupt account registry
+// aborts the CLI (fail closed) instead of silently rewriting the registry.
+try {
+  ensureDefaultAccount();
+} catch (err) {
+  if (err instanceof SettingsParseError) {
+    console.error(`Error: ${err.message}`);
+    process.exit(1);
+  }
+  throw err;
+}
 
 switch (command) {
   case 'add':
@@ -1151,6 +1168,8 @@ async function cmdOnboard() {
 async function cmdConsolidate(consolidateArgs) {
   let from = 'default';
   let dryRun = false;
+  let writeCanonical = false;
+  let allowProtected = false;
   const only = [];
   const components = new Set(COMPONENTS);
 
@@ -1172,6 +1191,10 @@ async function cmdConsolidate(consolidateArgs) {
       }
     } else if (a === '--dry-run' || a === '-n') {
       dryRun = true;
+    } else if (a === '--write-canonical') {
+      writeCanonical = true;
+    } else if (a === '--allow-protected') {
+      allowProtected = true;
     } else if (skipFlags[a]) {
       components.delete(skipFlags[a]);
     } else if (a === '--help' || a === '-h') {
@@ -1193,7 +1216,10 @@ Options:
   --no-plugins      Skip the plugins symlink
   --no-claude-md    Skip the CLAUDE.md symlink
   --no-mcp          Skip copying MCP servers
-  --no-settings     Skip merging settings.json`);
+  --no-settings     Skip merging settings.json
+  --write-canonical Also write through settings symlinked to a shared canonical file
+  --allow-protected Permit changes to protected keys (permissions, enabledPlugins,
+                    hooks referencing ~/.agents/)`);
       return;
     } else if (a.startsWith('-')) {
       console.error(`Unknown flag: ${a}`);
@@ -1209,6 +1235,8 @@ Options:
       only: only.length ? only : null,
       components: [...components],
       dryRun,
+      writeCanonical,
+      allowProtected,
     });
 
     if (result.targets.length === 0) {
@@ -1224,6 +1252,14 @@ Options:
       }
     }
     console.log(`\n${dryRun ? 'Dry run complete — no changes made.' : 'Consolidation complete.'}`);
+
+    const hadErrors = result.reports.some(r =>
+      Object.values(r.components).some(c => c.error)
+    );
+    if (hadErrors) {
+      console.error('Some targets were aborted — nothing was written for them. See errors above.');
+      process.exitCode = 1;
+    }
   } catch (err) {
     console.error(`Error: ${err.message}`);
     process.exit(1);
@@ -1571,14 +1607,18 @@ function cmdWebhookLogs() {
 
 async function cmdHooks(args) {
   const subcommand = args[0];
+  const writeCanonical = args.includes('--write-canonical');
+  const allowProtected = args.includes('--allow-protected');
 
   if (subcommand === 'install') {
-    installHooksToAllProfiles();
+    installHooksToAllProfiles({ writeCanonical, allowProtected });
   } else if (subcommand === 'status') {
     showHooksStatus();
   } else {
     console.log('Usage:');
     console.log('  claude-nonstop hooks install   Install hooks into all profile settings');
+    console.log('    --write-canonical            Also write through settings symlinked to a shared canonical file');
+    console.log('    --allow-protected            Permit changes to protected keys (permissions, enabledPlugins, ~/.agents hooks)');
     console.log('  claude-nonstop hooks status    Show hook status for all profiles');
   }
 }
@@ -1594,7 +1634,7 @@ function getHookCommand(hookType) {
   return `node "${hookScript}" ${typeArg}`;
 }
 
-function installHooksToAllProfiles() {
+function installHooksToAllProfiles({ writeCanonical = false, allowProtected = false } = {}) {
   const accounts = getAccounts();
   const hookScript = join(PROJECT_ROOT, 'remote', 'hook-notify.cjs');
 
@@ -1604,24 +1644,29 @@ function installHooksToAllProfiles() {
   }
 
   const hookTypes = ['Stop', 'SessionStart', 'PostToolUse', 'PreToolUse'];
+  let installed = 0;
+  let failed = 0;
 
   for (const account of accounts) {
     const settingsPath = join(account.configDir, 'settings.json');
-    let settings = {};
 
-    if (existsSync(settingsPath)) {
-      try {
-        let raw = readFileSync(settingsPath, 'utf8');
-        // Strip ANSI escape codes if present (corrupted by terminal color output)
-        raw = raw.replace(/\x1b\[[0-9;]*m/g, '');
-        settings = JSON.parse(raw);
-      } catch {
-        console.warn(`  Warning: Could not parse ${settingsPath}, preserving skipDangerousModePermissionPrompt`);
-        settings = { skipDangerousModePermissionPrompt: true };
+    // Strict load: a corrupt settings.json ABORTS this account. It is never
+    // treated as empty/minimal — a wholesale rewrite from a fallback object
+    // is exactly how a canonical settings file gets wiped.
+    let loaded;
+    try {
+      loaded = loadStrict(settingsPath);
+    } catch (err) {
+      if (err instanceof SettingsParseError) {
+        console.error(`  ERROR (${account.name}): ${err.message}`);
+        failed++;
+        continue;
       }
+      throw err;
     }
 
-    if (!settings.hooks) settings.hooks = {};
+    const settings = structuredClone(loaded.data);
+    if (!settings.hooks || typeof settings.hooks !== 'object') settings.hooks = {};
 
     for (const hookType of hookTypes) {
       const command = getHookCommand(hookType);
@@ -1652,39 +1697,48 @@ function installHooksToAllProfiles() {
         matcher.async = true;
       }
 
-      // Remove old Claude-Code-Remote hooks and any previous version of our hook
-      if (settings.hooks[hookType]) {
-        settings.hooks[hookType] = settings.hooks[hookType].filter(m => {
-          if (!m.hooks) return true;
-          // Remove matchers whose only hook is an old claude-hook-notify or hook-notify
-          const isOldHook = m.hooks.every(h =>
-            h.command?.includes('claude-hook-notify.js') ||
-            h.command?.includes('hook-notify.cjs')
-          );
-          return !isOldHook;
-        });
-      }
-
-      // Add our hook
-      if (!settings.hooks[hookType]) {
-        settings.hooks[hookType] = [];
-      }
-      settings.hooks[hookType].push(matcher);
+      // Replace only entries owned by this exact hook script path (previous
+      // installs from this prefix). Foreign hooks — including ones that merely
+      // share the hook-notify.cjs basename at a different path — and empty
+      // placeholder matchers are left untouched.
+      settings.hooks[hookType] = mergeOwnedHookMatchers(
+        settings.hooks[hookType],
+        matcher,
+        hookScript
+      );
     }
 
-    // Ensure the settings directory exists
-    const settingsDir = dirname(settingsPath);
-    if (!existsSync(settingsDir)) {
-      mkdirSync(settingsDir, { recursive: true });
+    try {
+      const res = saveStrict(settingsPath, settings, {
+        prior: loaded,
+        configDir: account.configDir,
+        command: 'hooks-install',
+        writeCanonical,
+        allowProtected,
+      });
+      if (res.written) {
+        installed++;
+        console.log(`  Installed hooks: ${account.name} (${settingsPath})`);
+      } else {
+        // no-op / symlinked-to-canonical skips are not failures
+        if (res.reason === 'no-op (already up to date)') installed++;
+        console.log(`  ${account.name}: ${res.reason}`);
+      }
+    } catch (err) {
+      if (err instanceof ProtectedKeysError) {
+        console.error(`  ERROR (${account.name}): ${err.message}`);
+        failed++;
+        continue;
+      }
+      throw err;
     }
-
-    const tmpSettings = join(settingsDir, `.settings.${process.pid}.${Date.now()}.tmp`);
-    writeFileSync(tmpSettings, JSON.stringify(settings, null, 2) + '\n', { mode: 0o600 });
-    renameSync(tmpSettings, settingsPath);
-    console.log(`  Installed hooks: ${account.name} (${settingsPath})`);
   }
 
-  console.log(`\nHooks installed for ${accounts.length} profile(s).`);
+  console.log(`\nHooks installed for ${installed}/${accounts.length} profile(s).`);
+  if (failed > 0) {
+    console.error(`${failed} profile(s) were skipped due to errors — nothing was written for them.`);
+    process.exitCode = 1;
+  }
 }
 
 function showHooksStatus() {
@@ -1810,50 +1864,51 @@ function removeHooksFromAllProfiles() {
     settingsPaths.push(defaultSettings);
   }
 
+  const hookScript = join(PROJECT_ROOT, 'remote', 'hook-notify.cjs');
+  const configDirs = new Map(settingsPaths.map(p => [p, dirname(p)]));
+
   for (const settingsPath of settingsPaths) {
-    if (!existsSync(settingsPath)) continue;
+    // Strict load: a corrupt settings.json is SKIPPED with a warning — never
+    // parsed leniently, never rewritten from an empty fallback.
+    let loaded;
+    try {
+      loaded = loadStrict(settingsPath);
+    } catch (err) {
+      if (err instanceof SettingsParseError) {
+        console.warn(`  Skipped (unparseable): ${err.message}`);
+        continue;
+      }
+      throw err;
+    }
+    if (!loaded.exists || !loaded.data.hooks) continue;
+
+    // Remove only entries owned by this exact hook script path. Containers
+    // (hook-type arrays, the hooks object) are deleted only when OUR removal
+    // emptied them — pre-existing empty placeholders are left alone.
+    const { data: settings, modified } = removeOwnedHooks(
+      loaded.data,
+      ['Stop', 'SessionStart', 'PostToolUse', 'PreToolUse'],
+      hookScript
+    );
+    if (!modified) continue;
 
     try {
-      const settings = JSON.parse(readFileSync(settingsPath, 'utf8'));
-      if (!settings.hooks) continue;
-
-      let modified = false;
-      for (const hookType of ['Stop', 'SessionStart', 'PostToolUse', 'PreToolUse']) {
-        if (!settings.hooks[hookType]) continue;
-
-        const filtered = settings.hooks[hookType].filter(m => {
-          if (!m.hooks) return true;
-          const isOurHook = m.hooks.every(h =>
-            h.command?.includes('hook-notify.cjs')
-          );
-          return !isOurHook;
-        });
-
-        if (filtered.length !== settings.hooks[hookType].length) {
-          settings.hooks[hookType] = filtered;
-          modified = true;
-        }
-
-        // Remove empty hook arrays
-        if (settings.hooks[hookType].length === 0) {
-          delete settings.hooks[hookType];
-        }
-      }
-
-      // Remove empty hooks object
-      if (Object.keys(settings.hooks).length === 0) {
-        delete settings.hooks;
-      }
-
-      if (modified) {
-        const settingsDir = dirname(settingsPath);
-        const tmpSettings = join(settingsDir, `.settings.${process.pid}.${Date.now()}.tmp`);
-        writeFileSync(tmpSettings, JSON.stringify(settings, null, 2) + '\n', { mode: 0o600 });
-        renameSync(tmpSettings, settingsPath);
+      const res = saveStrict(settingsPath, settings, {
+        prior: loaded,
+        configDir: configDirs.get(settingsPath),
+        command: 'uninstall',
+      });
+      if (res.written) {
         console.log(`  Removed hooks: ${settingsPath}`);
+      } else {
+        console.log(`  ${settingsPath}: ${res.reason}`);
       }
-    } catch {
-      // Skip files we can't parse
+    } catch (err) {
+      if (err instanceof ProtectedKeysError) {
+        console.error(`  ERROR: ${err.message}`);
+        continue;
+      }
+      throw err;
     }
   }
 }

@@ -261,7 +261,10 @@ If `tmux send-keys` fails (non-zero exit), the webhook posts a warning to the ch
 
 ```
 bin/claude-nonstop.js
-  ├── lib/config.js
+  ├── lib/config.js ─── lib/settings-io.js (SettingsParseError)
+  ├── lib/settings-io.js (strict settings.json load/merge/backup/write)
+  ├── lib/consolidate.js ─── lib/config.js, lib/settings-io.js
+  ├── lib/table.js
   ├── lib/keychain.js ─── lib/config.js (DEFAULT_CLAUDE_DIR)
   ├── lib/usage.js
   ├── lib/scorer.js

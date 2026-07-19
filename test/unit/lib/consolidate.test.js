@@ -93,8 +93,20 @@ describe('consolidate', () => {
     assert.deepEqual(tj.projects, { '/target/path': { history: [1] } }, 'source project history not copied');
   });
 
-  it('merges settings with source winning, target-only keys kept', () => {
-    consolidateAccounts({ from: 'source', accounts });
+  it('aborts the settings merge when it would change protected keys (no --allow-protected)', () => {
+    // Source carries permissions the target does not have — changing the
+    // target's protected keys requires explicit --allow-protected.
+    const res = consolidateAccounts({ from: 'source', accounts, components: ['settings'] });
+    const rep = res.reports.find((r) => r.account === 'target');
+    assert.match(rep.components.settings.action, /ABORTED/, 'protected-key change must abort');
+    assert.equal(rep.components.settings.error, true);
+    const ts = JSON.parse(readFileSync(join(tgtDir, 'settings.json'), 'utf8'));
+    assert.equal(ts.permissions, undefined, 'target settings untouched after abort');
+    assert.ok(ts.statusLine, 'target-only statusLine preserved');
+  });
+
+  it('merges settings with source winning, target-only keys kept (--allow-protected)', () => {
+    consolidateAccounts({ from: 'source', accounts, allowProtected: true });
     const ts = JSON.parse(readFileSync(join(tgtDir, 'settings.json'), 'utf8'));
     assert.equal(ts.permissions.defaultMode, 'bypassPermissions', 'source permissions applied');
     assert.deepEqual(ts.env, { FOO: '1' }, 'source env applied');

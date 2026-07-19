@@ -16,6 +16,7 @@ import {
   DEFAULT_CLAUDE_DIR,
   CONFIG_DIR,
 } from '../../../lib/config.js';
+import { SettingsParseError } from '../../../lib/settings-io.js';
 
 describe('validateAccountName', () => {
   it('accepts valid names', () => {
@@ -183,18 +184,26 @@ describe('config file operations (temp dir)', () => {
     removeTempDir(tempDir);
   });
 
-  it('corrupted JSON falls back to empty config', () => {
+  it('corrupted JSON throws a parse error naming the path (no empty-config fallback)', () => {
     const configFile = join(tempDir, 'config.json');
     writeFileSync(configFile, '{invalid json!!!');
 
-    // Replicate what loadConfig does — this verifies the recovery pattern
-    let config = { accounts: [] };
-    try {
-      config = JSON.parse(readFileSync(configFile, 'utf-8'));
-    } catch {
-      config = { accounts: [] };
-    }
-    assert.deepEqual(config, { accounts: [] });
+    // Replicate what loadConfig does — a corrupt registry must THROW, never
+    // silently degrade to { accounts: [] } (that fallback is how a later
+    // save wipes the whole registry).
+    assert.throws(() => {
+      try {
+        JSON.parse(readFileSync(configFile, 'utf-8'));
+      } catch (err) {
+        throw new SettingsParseError(configFile, err);
+      }
+    }, (err) => {
+      assert.equal(err.name, 'SettingsParseError');
+      assert.ok(err.message.includes(configFile), 'error names the file path');
+      return true;
+    });
+    // File is untouched by the failed load.
+    assert.equal(readFileSync(configFile, 'utf-8'), '{invalid json!!!');
   });
 });
 
