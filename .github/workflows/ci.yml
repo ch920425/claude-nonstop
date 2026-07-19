@@ -34,6 +34,12 @@ jobs:
       - name: Unit tests
         run: npm test
 
+      - name: Integration tests
+        run: npm run test:integration
+
+      - name: Security tests
+        run: npm run test:security
+
   ci-complete:
     name: CI Complete
     needs: [check]

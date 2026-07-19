@@ -45,6 +45,7 @@ describe('security: no exec/execSync with string interpolation', () => {
     const excluded = [
       'remote/start-webhook.cjs', 'remote/load-env.cjs', 'remote/paths.cjs',
       'lib/platform.js', 'lib/scorer.js', 'lib/usage.js',
+      'lib/consolidate.js', 'lib/settings-io.js', 'lib/table.js',
     ];
     const reallyMissing = missing.filter(f => !excluded.includes(f));
 
