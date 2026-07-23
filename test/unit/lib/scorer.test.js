@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { pickBestAccount, pickByPriority, pickPreemptAccount, PRIORITY_THRESHOLD, PREEMPT_THRESHOLD } from '../../../lib/scorer.js';
+import { pickBestAccount, pickByPriority, pickPreemptAccount, effectiveUtilization, PRIORITY_THRESHOLD, PREEMPT_THRESHOLD } from '../../../lib/scorer.js';
 
 const makeAccount = (name, sessionPercent, weeklyPercent, opts = {}) => ({
   name,
@@ -9,7 +9,7 @@ const makeAccount = (name, sessionPercent, weeklyPercent, opts = {}) => ({
   priority: opts.priority ?? undefined,
   usage: opts.error
     ? { error: opts.error }
-    : { sessionPercent, weeklyPercent },
+    : { sessionPercent, weeklyPercent, modelLimitPercent: opts.modelLimitPercent ?? null },
 });
 
 /**
@@ -451,5 +451,21 @@ describe('spend-metered (Enterprise) accounts', () => {
     assert.ok(result);
     assert.equal(result.account.name, 'enterprise');
     assert.ok(result.reason.includes('spend: 5%'), result.reason);
+  });
+});
+
+describe('effectiveUtilization — per-model scoped limit', () => {
+  it('folds the scoped limit into selection', () => {
+    assert.equal(effectiveUtilization({ sessionPercent: 10, weeklyPercent: 20, modelLimitPercent: 90 }), 90);
+    assert.equal(effectiveUtilization({ sessionPercent: 95, weeklyPercent: 20, modelLimitPercent: 30 }), 95);
+    assert.equal(effectiveUtilization({ sessionPercent: 10, weeklyPercent: 20, modelLimitPercent: null }), 20);
+  });
+
+  it('skips an account exhausted only on its model-scoped limit', () => {
+    const accounts = [
+      makeAccount('scoped-exhausted', 11, 59, { priority: 1, modelLimitPercent: 100 }),
+      makeAccount('healthy', 20, 30, { priority: 2, modelLimitPercent: 10 }),
+    ];
+    assert.equal(pickByPriority(accounts)?.account.name, 'healthy');
   });
 });

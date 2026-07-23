@@ -30,3 +30,4 @@ prebuilds/
 
 # OMC agent runtime/planning state
 .omc/
+.claude/

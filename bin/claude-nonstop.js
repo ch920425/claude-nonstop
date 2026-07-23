@@ -508,12 +508,15 @@ async function cmdStatus() {
       return a.name.localeCompare(b.name);
     });
 
+    const modelLimitName = ordered.map((a) => a.usage?.modelLimitName).find(Boolean) || 'Model';
+
     const columns = [
       { header: 'Account', width: 16, align: 'left' },
       { header: 'Email · Org [tier]', width: 26, align: 'left' },
       { header: 'Priority', width: 8, align: 'center' },
       { header: '5-hour', width: 13, align: 'left' },
       { header: '7-day', width: 7, align: 'left' },
+      { header: `${modelLimitName} wk`, width: 12, align: 'left' },
       { header: 'Resets', width: 14, align: 'left' },
     ];
 
@@ -524,10 +527,11 @@ async function cmdStatus() {
       const priCell = account.priority != null ? String(account.priority) : '—';
       const u = account.usage;
 
-      let fiveHour, sevenDay, resets;
+      let fiveHour, sevenDay, modelWeekly, resets;
       if (u.error) {
         fiveHour = '⚠️ error';
         sevenDay = '—';
+        modelWeekly = '—';
         resets = String(u.error);
       } else if (u.meterType === 'spend') {
         const used = formatSpendAmount(u.spendUsedMinor, u.spendCurrency, u.spendExponent);
@@ -538,17 +542,21 @@ async function cmdStatus() {
           fiveHour = `spend ${u.spendPercent}% (${used} / ${limit})`;
         }
         sevenDay = '—';
+        modelWeekly = '—';
         resets = u.spendResetsAt ? formatAbsoluteReset(u.spendResetsAt) : '—';
       } else {
         fiveHour = `${usageDot(u.sessionPercent)} ${u.sessionPercent}%`;
         sevenDay = `${usageDot(u.weeklyPercent)} ${u.weeklyPercent}%`;
+        modelWeekly = u.modelLimitPercent != null
+          ? `${usageDot(u.modelLimitPercent)} ${u.modelLimitPercent}%`
+          : '—';
         const parts = [];
         if (u.sessionResetsAt) parts.push(`session ${shortDur(u.sessionResetsAt)}`);
         if (u.weeklyResetsAt) parts.push(`weekly ${shortDur(u.weeklyResetsAt, true)}`);
         resets = parts.length ? parts.join(' · ') : '—';
       }
 
-      return [acctCell, identity, priCell, fiveHour, sevenDay, resets];
+      return [acctCell, identity, priCell, fiveHour, sevenDay, modelWeekly, resets];
     });
 
     console.log(makeTable(columns, rows));
@@ -2123,4 +2131,3 @@ function formatSpendAmount(amountMinor, currency = 'USD', exponent = 2) {
     return `${major.toFixed(exp)} ${currency || ''}`.trim();
   }
 }
-
